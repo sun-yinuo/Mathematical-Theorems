@@ -1,0 +1,135 @@
+name: Build & Deploy PDFs to Pages
+
+on:
+  push:
+    branches: [main] # 若默认分支是 master 请改成 master
+    paths:
+      - "**.typ"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# 防止连续 push 时多个部署任务互相覆盖
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Typst
+        uses: typst-community/setup-typst@v4
+
+      - name: Install CJK Fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fonts-noto-cjk
+
+      - name: Compile Typst & Generate index.html
+        run: |
+          mkdir -p dist
+          for f in [0-9]*.typ; do
+            [ -f "$f" ] || continue
+            typst compile --root . "$f" "dist/${f%.typ}.pdf"
+          done
+
+          python3 - <<'PY'
+          import html
+          import pathlib
+          import re
+          from urllib.parse import quote
+
+          dist = pathlib.Path("dist")
+          items = []
+          for pdf in sorted(dist.glob("*.pdf")):
+              typ = pathlib.Path(f"{pdf.stem}.typ")
+              title = pdf.stem
+              if typ.exists():
+                  content = typ.read_text(encoding="utf-8")
+                  # 自动读取 #theorem("...") 里的定理标题作为列表名称
+                  m = re.search(r'#theorem\(\s*"([^"]+)"', content)
+                  if m:
+                      title = m.group(1)
+              href = html.escape(quote(pdf.name), quote=True)
+              items.append(
+                  f'<li><a href="{href}">{html.escape(title)}</a>'
+                  f'<span>{html.escape(pdf.name)}</span></li>'
+              )
+
+          list_html = "\n    ".join(items) if items else "<li>暂无已编译的 PDF</li>"
+          page = f"""<!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>数学定理手札</title>
+            <style>
+              body {{
+                font-family: -apple-system, BlinkMacSystemFont, "Noto Sans CJK SC", sans-serif;
+                max-width: 680px;
+                margin: 48px auto;
+                padding: 0 20px;
+                color: #18181b;
+                line-height: 1.6;
+              }}
+              h1 {{
+                font-size: 1.45rem;
+                border-bottom: 1.5px solid #18181b;
+                padding-bottom: 8px;
+                margin-bottom: 18px;
+              }}
+              ul {{ list-style: none; padding: 0; margin: 0; }}
+              li {{
+                display: flex;
+                justify-content: space-between;
+                align-items: baseline;
+                gap: 12px;
+                padding: 10px 4px;
+                border-bottom: 1px solid #e4e4e7;
+              }}
+              a {{ color: #1b365d; text-decoration: none; font-weight: 600; }}
+              a:hover {{ text-decoration: underline; }}
+              span {{
+                color: #71717a;
+                font-size: 0.85rem;
+                font-family: ui-monospace, SFMono-Regular, monospace;
+              }}
+            </style>
+          </head>
+          <body>
+            <h1>数学定理手札</h1>
+            <ul>
+              {list_html}
+            </ul>
+          </body>
+          </html>
+          """
+          (dist / "index.html").write_text(page, encoding="utf-8")
+          PY
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
